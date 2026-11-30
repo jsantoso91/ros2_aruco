@@ -118,7 +118,7 @@ class ArucoNode(rclpy.node.Node):
         # Make sure we have a valid dictionary id:
         try:
             dictionary_id = cv2.aruco.__getattribute__(dictionary_id_name)
-            if type(dictionary_id) != type(cv2.aruco.DICT_5X5_100):
+            if type(dictionary_id) != type(cv2.aruco.DICT_4X4_50):
                 raise AttributeError
         except AttributeError:
             self.get_logger().error(
@@ -133,13 +133,14 @@ class ArucoNode(rclpy.node.Node):
         )
 
         self.create_subscription(
-            Image, image_topic, self.image_callback, qos_profile_sensor_data
+            Image, image_topic, self.image_callback, 10
         )
 
         # Set up publishers
         self.poses_pub = self.create_publisher(PoseArray, "aruco_poses", 10)
-        self.markers_pub = self.create_publisher(ArucoMarkers, "aruco_markers", 10)
-
+        self.markers_pub = self.create_publisher(ArucoMarkers, "aruco_markers", qos_profile_sensor_data)
+        self.annotated_image_pub = self.create_publisher(Image, 'image_with_markers', 10)
+            
         # Set up fields for camera parameters
         self.info_msg = None
         self.intrinsic_mat = None
@@ -147,9 +148,16 @@ class ArucoNode(rclpy.node.Node):
 
         self.aruco_dictionary = cv2.aruco.Dictionary_get(dictionary_id)
         self.aruco_parameters = cv2.aruco.DetectorParameters_create()
+
+        self.aruco_parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        self.aruco_parameters.cornerRefinementWinSize = 3  # Keep window small because marker is small
+        self.aruco_parameters.cornerRefinementMaxIterations = 50
+        self.aruco_parameters.minMarkerPerimeterRate = 0.003
+
         self.bridge = CvBridge()
 
     def info_callback(self, info_msg):
+        self.get_logger().info(f"INFO_CALLBACK")
         self.info_msg = info_msg
         self.intrinsic_mat = np.reshape(np.array(self.info_msg.k), (3, 3))
         self.distortion = np.array(self.info_msg.d)
@@ -157,6 +165,7 @@ class ArucoNode(rclpy.node.Node):
         self.destroy_subscription(self.info_sub)
 
     def image_callback(self, img_msg):
+        self.get_logger().debug(f"IMAGE_CALLBACK")
         if self.info_msg is None:
             self.get_logger().warn("No camera info has been received!")
             return
@@ -178,22 +187,46 @@ class ArucoNode(rclpy.node.Node):
             cv_image, self.aruco_dictionary, parameters=self.aruco_parameters
         )
         if marker_ids is not None:
+            color_cv_image = cv2.cvtColor(cv_image, cv2.COLOR_GRAY2RGB)
+            color = (0, 255, 0)
+            cv2.aruco.drawDetectedMarkers(color_cv_image, corners, marker_ids, borderColor=color)
+            annotated_msg = self.bridge.cv2_to_imgmsg(color_cv_image, encoding='rgb8')
+            annotated_msg.header = img_msg.header # Keep original timestamp/frame_id
+        
             if cv2.__version__ > "4.0.0":
-                rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
-                    corners, self.marker_size, self.intrinsic_mat, self.distortion
-                )
+                rvecs, tvecs = [], []
+                marker_object_points = np.array([
+                    [-self.marker_size / 2,  self.marker_size / 2, 0],
+                    [ self.marker_size / 2,  self.marker_size / 2, 0],
+                    [ self.marker_size / 2, -self.marker_size / 2, 0],
+                    [-self.marker_size / 2, -self.marker_size / 2, 0]
+                ], dtype=np.float32)
+                
+                for i in range(len(marker_ids)):
+                    marker_image_points = corners[i].reshape((4, 2)).astype(np.float32)
+                        
+                    success, rvec, tvec = cv2.solvePnP(
+                        marker_object_points,
+                        marker_image_points,
+                        self.intrinsic_mat,
+                        self.distortion,
+                        flags=cv2.SOLVEPNP_IPPE_SQUARE
+                    )
+                    tvecs.append(tvec.ravel())
+                    rvecs.append(rvec.ravel())
+
             else:
                 rvecs, tvecs = cv2.aruco.estimatePoseSingleMarkers(
                     corners, self.marker_size, self.intrinsic_mat, self.distortion
                 )
             for i, marker_id in enumerate(marker_ids):
                 pose = Pose()
-                pose.position.x = tvecs[i][0][0]
-                pose.position.y = tvecs[i][0][1]
-                pose.position.z = tvecs[i][0][2]
+                pose.position.x = tvecs[i][0]
+                pose.position.y = tvecs[i][1]
+                pose.position.z = tvecs[i][2]
 
                 rot_matrix = np.eye(4)
-                rot_matrix[0:3, 0:3] = cv2.Rodrigues(np.array(rvecs[i][0]))[0]
+                rot_matrix[0:3, 0:3] = cv2.Rodrigues(rvecs[i])[0]
                 quat = tf_transformations.quaternion_from_matrix(rot_matrix)
 
                 pose.orientation.x = quat[0]
@@ -207,16 +240,21 @@ class ArucoNode(rclpy.node.Node):
 
             self.poses_pub.publish(pose_array)
             self.markers_pub.publish(markers)
+            self.annotated_image_pub.publish(annotated_msg)
 
 
 def main():
     rclpy.init()
     node = ArucoNode()
-    rclpy.spin(node)
 
-    node.destroy_node()
-    rclpy.shutdown()
-
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == "__main__":
     main()
